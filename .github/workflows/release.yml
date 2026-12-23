@@ -35,14 +35,13 @@ on:
       - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   # ── Windows x64 build ──────────────────────────────────────────────────
   build-windows:
     name: build windows-x64
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -113,6 +112,8 @@ jobs:
     runs-on: ubuntu-22.04
     container:
       image: nvidia/cuda:12.4.1-cudnn9-devel-ubuntu22.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -171,6 +172,8 @@ jobs:
     needs: [build-windows, build-linux]
     if: github.event_name == 'push'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -208,7 +211,10 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create release & upload assets
-        uses: softprops/action-gh-release@v2
+        # Pinned to the commit that @v2 resolves to (3bb12739…).
+        # v2 is a floating tag; pinning prevents a compromised or
+        # typosquatted push from silently entering the release pipeline.
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: false
