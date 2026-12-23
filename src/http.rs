@@ -126,30 +126,38 @@ pub fn route(req: &Request, model: &str, ctx: usize) -> (u16, &'static str, Stri
     }
 }
 
-/// Read exactly one request from `stream` (up to `MAX_REQUEST_BYTES`), parse
-/// it, and write the response. Returns `true` if the connection should stay
-/// open (keep-alive), `false` to close.
-fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, String> {
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+/// Read one HTTP request from `stream` into `buf` (extending any existing
+/// content, supporting pipelined keep-alive input), parse it, and drain any
+/// POST body. Returns the parsed `Request` and the total byte count in `buf`
+/// after the drain.
+pub fn read_request(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<(Request, usize), String> {
     let mut chunk = [0u8; 4096];
     loop {
         if buf.len() >= MAX_REQUEST_BYTES {
             return Err("request too large".into());
         }
+        let space = MAX_REQUEST_BYTES - buf.len();
+        let cap = space.min(chunk.len());
         let n = stream
-            .read(&mut chunk[..MAX_REQUEST_BYTES - buf.len()])
+            .read(&mut chunk[..cap])
             .map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             break; // client closed
         }
         buf.extend_from_slice(&chunk[..n]);
-        // O(1) terminator check: last 3 bytes of buf + this byte form the
-        // only window that can newly contain \r\n\r\n.
-        if buf.len() >= 4 && &buf[buf.len() - 4..buf.len()] == b"\r\n\r\n" {
+        // Terminator check: scan only the last `n + 3` bytes — the only span
+        // in which a new \r\n\r\n can start after a read of `n` bytes. A
+        // bare last-4-bytes check misses a terminator that straddles the
+        // start of the freshly-read slice, which would defeat the size cap.
+        let from = buf.len().saturating_sub(n + 3);
+        if buf.len() >= 4 && buf[from..].windows(4).any(|w| w == b"\r\n\r\n") {
             break; // headers complete; POST bodies drained after parse
         }
     }
-    let req = parse_request(&buf).ok_or("malformed request")?;
+    let req = parse_request(buf).ok_or("malformed request")?;
     // Drain a POST body (Content-Length bytes) before routing, so body
     // bytes can't be misread as the next request on a keep-alive socket.
     if req.method == "POST" {
@@ -164,8 +172,12 @@ fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, S
                 if space == 0 {
                     return Err("request too large".into());
                 }
+                // `space` can exceed `chunk.len()` (e.g. a 64 KB body with
+                // an 8 KB head leaves 56 KB of space but only 4 KB of chunk);
+                // cap the read to what the buffer can actually hold.
+                let cap = space.min(chunk.len());
                 let n = stream
-                    .read(&mut chunk[..space])
+                    .read(&mut chunk[..cap])
                     .map_err(|e| format!("read body: {e}"))?;
                 if n == 0 {
                     return Err("truncated body".into());
@@ -176,6 +188,15 @@ fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, S
         }
         // No Content-Length → nothing to drain; route() will 405 POST anyway.
     }
+    Ok((req, buf.len()))
+}
+
+/// Read exactly one request from `stream` (up to `MAX_REQUEST_BYTES`), parse
+/// it, and write the response. Returns `true` if the connection should stay
+/// open (keep-alive), `false` to close.
+fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let (req, consumed) = read_request(stream, &mut buf)?;
     let (status, reason, body, keep_alive) = route(&req, model, ctx);
     if req.method != "HEAD" {
         let resp = json_response(status, reason, &body, keep_alive);
@@ -184,6 +205,9 @@ fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, S
             .and_then(|_| stream.flush())
             .map_err(|e| format!("write: {e}"))?;
     }
+    // Consume all parsed bytes so the next keep-alive request starts clean.
+    let _ = consumed;
+    buf.truncate(0);
     Ok(keep_alive)
 }
 

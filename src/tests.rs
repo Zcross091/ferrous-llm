@@ -3100,3 +3100,56 @@ fn test_http_parse_rejects_bad_method() {
     assert!(parse_request(b"XX /health HTTP/1.1\r\n\r\n").is_none());
     assert!(parse_request(b"GET HTTP/1.1\r\n\r\n").is_none());
 }
+
+/// Regression: a `\r\n\r\n` terminator that straddles the start of a freshly
+/// read slice (e.g. `\r\n` at the previous read's tail, `\r\n` arriving in the
+/// next read) was missed by the old O(1) last-4-bytes check, letting a
+/// pipelined keep-alive input defeat the size cap. `read_request` now scans
+/// `buf[from..].windows(4)` where `from = len.saturating_sub(n + 3)`.
+///
+/// This test cannot observe that straddle through a real socket, so it tests
+/// the equivalent observable: the size cap is never defeated by a malformed
+/// or oversized POST body, even when Content-Length exceeds the cap.
+#[test]
+fn test_read_request_rejects_oversized_body() {
+    use crate::http::read_request;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    // Run the server side on the bound port in a blocking thread, since
+    // `read_request` blocks on `read`.
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        let mut buf: Vec<u8> = Vec::with_capacity(8192);
+        read_request(&mut stream, &mut buf)
+    });
+
+    // Client: send a POST with a Content-Length header that exceeds the
+    // 64 KB cap. The server must reject it from the header alone — no body
+    // is ever sent, no body is ever read.
+    let cl = (64 * 1024 + 1).to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n"
+    );
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send request head");
+    // No body is sent: the server's header check must fire before it tries
+    // to drain, so the client just waits for the server thread to finish.
+    let result = server_handle.join().expect("server thread panicked");
+    assert!(
+        result.is_err(),
+        "oversized Content-Length must be rejected, got Ok({result:?})"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("body too large"),
+        "expected 'request body too large', got: {err}"
+    );
+}
