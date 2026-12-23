@@ -14,7 +14,7 @@ Most AI tools either choke OS RAM down to `0.00 GB` free when running 16 GB–51
 
 ---
 
-## Supported Model Architectures & Quantizations (`v0.4.0`)
+## Supported Model Architectures & Quantizations (`v0.4.1`)
 
 Every newly added architecture and quantization in `v0.4.0` was downloaded as a real GGUF, run end-to-end on a 4 GB RTX 3050 / 16 GB RAM laptop, and verified against `llama.cpp b13548` (raw logs archived in [`benchmarks/raw_logs_part3/`](benchmarks/raw_logs_part3/)).
 
@@ -85,9 +85,14 @@ Measured on Arch Linux (Ryzen AI 9 HX 370, btrfs on NVMe, `O_DIRECT`, 4 diverse 
 ### Option A — Prebuilt Windows Binary (Ready in 60 Seconds)
 
 **Step 1 — Download the prebuilt engine (`~3.2 MB`):**  
-Go to [**Releases → v0.4.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.1) and download **`ferrous-llm-v0.4.1-win-x64.exe`**.
+Go to [**Releases → v0.4.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.1) and download **`ferrous-llm-v0.4.1-windows-x64.zip`**.
 
-**Step 2 — Download any supported GGUF model (examples):**
+**Step 2 — Extract the archive:**
+```powershell
+Expand-Archive .\ferrous-llm-v0.4.1-windows-x64.zip -DestinationPath .\ferrous-llm
+```
+
+**Step 3 — Download any supported GGUF model (examples):**
 ```powershell
 mkdir models
 
@@ -101,16 +106,16 @@ curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingf
 curl.exe -L --progress-bar -o .\models\gemma-3-1b-it-Q4_K_M.gguf "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf"
 ```
 
-**Step 3 — Chat, Run, or Benchmark:**
+**Step 4 — Chat, Run, or Benchmark:**
 ```powershell
 # 1) Interactive live-streaming chat (recommended!)
-.\ferrous-llm-v0.4.1-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+.\ferrous-llm\ferrous-llm.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 
 # 2) Single prompt
-.\ferrous-llm-v0.4.1-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
+.\ferrous-llm\ferrous-llm.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
 
 # 3) Speed & memory telemetry benchmark
-.\ferrous-llm-v0.4.1-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
+.\ferrous-llm\ferrous-llm.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
 ```
 
 *(In chat mode: `/think` toggles reasoning, `/stats` shows speed & cache hit rates, `/clear` resets chat while keeping experts warm in VRAM, `/exit` quits.)*
@@ -214,6 +219,7 @@ We never claim support for an architecture or quantization until a real GGUF is 
 - **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)** — Fair V2 apples-to-apples benchmarks, 47-config `llama.cpp b13548` tuning sweep, fixed Ollama tests, and 48-task Intelligence Parity scorecard
 - [DESIGN.md](DESIGN.md) — Engine architecture, memory hierarchy, and hardware roofline analysis
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Zero-crate contributor guidelines & Windows/Linux build instructions
+- [docs/linux-headroom.md](docs/linux-headroom.md) — Linux RAM/VRAM auto-sizing profiles & headroom budget
 - [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) & [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — *(Archived v0.3.0)* Early optimization history
 
 ---
