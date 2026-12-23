@@ -1,0 +1,110 @@
+# Task 2 (#7): Linux release binaries.
+#
+# Ships a prebuilt ferrous-llm linux-x64 artifact with embedded sm_75 PTX,
+# built via nvcc (the NVRTC fast path is Windows-only in build.rs, so a
+# CUDA toolkit is required here to produce a non-empty PTX blob).
+#
+# Triggers:
+#   - push of a v* tag   → creates/updates the GitHub release and uploads
+#                           the tarball as an asset.
+#   - workflow_dispatch   → manual run for dry-run testing; uploads the
+#                           artifact to the workflow run but does not touch
+#                           any release.
+#
+# The binary embeds sm_75 PTX (one universal blob spanning GTX 16xx … RTX
+# 50xx); there is deliberately no matrix here — the no-CUDA fallback build
+# (empty PTX, CPU path) is already exercised on ubuntu-latest by ci.yml.
+#
+# Task 3 (#13) will add the Windows counterpart and consolidate the two
+# into a single multi-platform release pipeline; this file is intentionally
+# Linux-scoped so the Linux build path stays independently verifiable.
+
+name: Linux release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: build linux-x64
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.4.1-cudnn9-devel-ubuntu22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            curl ca-certificates build-essential pkg-config
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          version="$(grep -E '^version *= *"[0-9][0-9.]+"' Cargo.toml | head -n 1 | sed -E 's/^version *= *"([^"]+)"$/\1/')"
+          bin="ferrous-llm"
+          mkdir -p dist/${bin}-v${version}-linux-x64
+          cp target/release/ferrous-llm "dist/${bin}-v${version}-linux-x64/${bin}"
+          {
+            printf 'ferrous-llm v%s (linux-x64)\n' "${version}"
+            printf 'Embedded PTX: sm_75 (GTX 16xx / RTX 20xx-50xx)\n'
+            printf 'Runs with a standard NVIDIA driver (528+); no CUDA toolkit needed.\n'
+            printf '\n'
+            printf 'Usage:\n'
+            printf '  ./ferrous-llm info  --model model.gguf\n'
+            printf '  ./ferrous-llm run   --model model.gguf --prompt YOUR_TEXT\n'
+            printf '  ./ferrous-llm chat  --model model.gguf\n'
+            printf '  ./ferrous-llm bench --model model.gguf\n'
+          } > "dist/${bin}-v${version}-linux-x64/README.txt"
+          tar -C dist -czf "${bin}-v${version}-linux-x64.tar.gz" \
+            "${bin}-v${version}-linux-x64"
+
+      - name: Upload to workflow (dry-run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/*.tar.gz
+
+  publish-release:
+    name: publish GitHub release
+    needs: build-linux
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+
+      - name: Create release & upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/**/*.tar.gz

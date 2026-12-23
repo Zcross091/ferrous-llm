@@ -115,6 +115,37 @@ curl.exe -L --progress-bar -o .\models\gemma-3-1b-it-Q4_K_M.gguf "https://huggin
 
 *(In chat mode: `/think` toggles reasoning, `/stats` shows speed & cache hit rates, `/clear` resets chat while keeping experts warm in VRAM, `/exit` quits.)*
 
+### Option A — Prebuilt Linux Binary (Ready in 60 Seconds)
+
+**Step 1 — Download the prebuilt engine (`~3 MB`):**
+Go to [**Releases**](https://github.com/rohitrppatil9188/ferrous-llm/releases/latest) and download the latest **`ferrous-llm-vX.Y.Z-linux-x64.tar.gz`**. The binary embeds `sm_75` PTX 8.0 kernels, so a standard NVIDIA driver (528+) is all you need — no CUDA Toolkit.
+
+**Step 2 — Extract and run:**
+```bash
+mkdir -p models && cd models
+curl -L --progress-bar -o ./LFM2.5-8B-A1B-Q6_K.gguf "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.5-8B-A1B-Q6_K.gguf"
+
+cd ..
+tar -xzf ferrous-llm-vX.Y.Z-linux-x64.tar.gz   # ← your downloaded version
+cd ferrous-llm-vX.Y.Z-linux-x64
+chmod +x ferrous-llm
+
+# 1) Interactive live-streaming chat
+./ferrous-llm chat --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+
+# 2) Single prompt
+./ferrous-llm run --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024
+
+# 3) Speed & memory telemetry benchmark
+./ferrous-llm bench --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3
+```
+
+**RAM headroom:** The Tier 1 (RAM) expert cache auto-sizes from `MemAvailable`
+(Linux `/proc/meminfo`), reserving 1.5–2.0 GiB for the OS. See
+[docs/linux-headroom.md](docs/linux-headroom.md) for the full 16/32 GB swap
+profiles and how to pin the cache size with `--ram-mb` for reproducible
+benchmarks.
+
 ---
 
 ### Option B — Build From Source (Windows & Linux x86-64)
