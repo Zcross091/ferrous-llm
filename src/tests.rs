@@ -2994,3 +2994,55 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
     eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
 }
+
+// ─── #3: pure-Rust HTTP parser (serve subcommand) ───────────────────────────
+
+const HEALTH_GET: &[u8] = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+
+#[test]
+fn test_http_parse_get_request() {
+    use crate::http::parse_request;
+    let req = parse_request(HEALTH_GET).expect("valid GET /health must parse");
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/health");
+    assert_eq!(req.header("host").expect("Host header"), "127.0.0.1:8080");
+}
+
+#[test]
+fn test_http_parse_strips_query_string() {
+    use crate::http::parse_request;
+    let raw = b"GET /v1/models?limit=5 HTTP/1.1\r\n\r\n";
+    let req = parse_request(raw).expect("query string must not break path");
+    assert_eq!(req.path, "/v1/models");
+}
+
+#[test]
+fn test_http_parse_rejects_garbage() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"garbage").is_none());
+    assert!(parse_request(b"\x00\x01\x02").is_none());
+    assert!(parse_request(b"").is_none());
+}
+
+#[test]
+fn test_http_parse_rejects_non_http1() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"GET / HTTP/2.0\r\n\r\n").is_none());
+    assert!(parse_request(b"GET / HTTP/10\r\n\r\n").is_none());
+}
+
+#[test]
+fn test_http_parse_lowercases_header_names() {
+    use crate::http::parse_request;
+    let raw = b"GET /health HTTP/1.1\r\nContent-Type: application/json\r\nCONNECTION: keep-alive\r\n\r\n";
+    let req = parse_request(raw).expect("parse");
+    assert!(req.header("content-type").is_some());
+    assert_eq!(req.header("connection"), Some("keep-alive"));
+}
+
+#[test]
+fn test_http_parse_rejects_bad_method() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"XX /health HTTP/1.1\r\n\r\n").is_none());
+    assert!(parse_request(b"GET HTTP/1.1\r\n\r\n").is_none());
+}
