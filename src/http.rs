@@ -143,11 +143,39 @@ fn handle_one(stream: &mut TcpStream, model: &str, ctx: usize) -> Result<bool, S
             break; // client closed
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break; // headers complete; GET/HEAD have no body, POST is 405 anyway
+        // O(1) terminator check: last 3 bytes of buf + this byte form the
+        // only window that can newly contain \r\n\r\n.
+        if buf.len() >= 4 && &buf[buf.len() - 4..buf.len()] == b"\r\n\r\n" {
+            break; // headers complete; POST bodies drained after parse
         }
     }
     let req = parse_request(&buf).ok_or("malformed request")?;
+    // Drain a POST body (Content-Length bytes) before routing, so body
+    // bytes can't be misread as the next request on a keep-alive socket.
+    if req.method == "POST" {
+        if let Some(cl) = req.header("content-length") {
+            let cl: usize = cl.trim().parse().map_err(|_| "bad content-length")?;
+            if cl > MAX_REQUEST_BYTES {
+                return Err("request body too large".into());
+            }
+            let mut have = 0usize;
+            while have < cl {
+                let space = MAX_REQUEST_BYTES - buf.len();
+                if space == 0 {
+                    return Err("request too large".into());
+                }
+                let n = stream
+                    .read(&mut chunk[..space])
+                    .map_err(|e| format!("read body: {e}"))?;
+                if n == 0 {
+                    return Err("truncated body".into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                have += n;
+            }
+        }
+        // No Content-Length → nothing to drain; route() will 405 POST anyway.
+    }
     let (status, reason, body, keep_alive) = route(&req, model, ctx);
     if req.method != "HEAD" {
         let resp = json_response(status, reason, &body, keep_alive);
