@@ -299,7 +299,10 @@ fn cmd_serve(cli: &CliArgs) -> Result<(), String> {
     };
     let model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
 
-    let backend = Arc::new(Mutex::new(ServeModelBackend { model }));
+    let backend = Arc::new(Mutex::new(ServeModelBackend {
+        model,
+        cached_tokens: Vec::new(),
+    }));
     http::register_backend(backend);
 
     http::serve(&cli.host, cli.port, &cli.model, cli.ctx)
@@ -309,12 +312,15 @@ fn cmd_serve(cli: &CliArgs) -> Result<(), String> {
 /// `serve` subcommand. Each chat call:
 ///   1. formats the request's `system` + `messages` via `format_chat_ex`,
 ///   2. encodes to tokens,
-///   3. runs `spec::generate_incremental` with a fresh `Sampler` seeded
+///   3. reuses the longest safe KV/recurrent prefix via `http::prefix_reuse_len`
+///      (full reset on partial mismatch for recurrent GDN/ShortConv models),
+///   4. runs `spec::generate_incremental` with a fresh `Sampler` seeded
 ///      from the request's `seed`,
-///   4. streams each generated token via the `stream` callback when
+///   5. streams each generated token via the `stream` callback when
 ///      `cr.stream` is true and honors `cr.stop` sequences.
 struct ServeModelBackend {
     model: LlmModel,
+    cached_tokens: Vec<u32>,
 }
 
 // `LlmModel` holds a raw CUDA device handle and a direct I/O reader
@@ -323,6 +329,16 @@ struct ServeModelBackend {
 // access is always serialized under the mutex.
 unsafe impl Send for ServeModelBackend {}
 unsafe impl Sync for ServeModelBackend {}
+
+impl ServeModelBackend {
+    /// Returns true if the loaded architecture holds non-KV recurrent state
+    /// (LFM2 ShortConv, Qwen3.5/Qwen4 GDN) that cannot be safely truncated on
+    /// a partial prefix mismatch.
+    fn is_recurrent(&self) -> bool {
+        matches!(self.model.cfg.arch, crate::model::ModelArch::Lfm2Moe)
+            || self.model.kv.conv_states.iter().any(|s| s.is_some())
+    }
+}
 
 impl http::ModelBackend for ServeModelBackend {
     fn chat(
@@ -342,6 +358,16 @@ impl http::ModelBackend for ServeModelBackend {
             .unwrap_or(256)
             .min(self.model.kv.max_seq.saturating_sub(prompt_tokens.len() + 2).max(1));
 
+        // Reuse longest safe prefix against the active KV/recurrent cache.
+        let is_rec = self.is_recurrent();
+        let reuse = http::prefix_reuse_len(&self.cached_tokens, &prompt_tokens, is_rec);
+        let reset_kv = reuse == 0;
+        let delta_tokens = if reset_kv {
+            &prompt_tokens[..]
+        } else {
+            &prompt_tokens[reuse..]
+        };
+
         let sampler_cfg = SamplerConfig {
             temperature: cr.temperature as f32,
             top_k: cr.top_k,
@@ -351,7 +377,11 @@ impl http::ModelBackend for ServeModelBackend {
             seed: cr.seed,
         };
         let mut sampler = Sampler::new(sampler_cfg);
-        let mut history: Vec<u32> = Vec::new();
+        let mut history: Vec<u32> = if reset_kv {
+            Vec::new()
+        } else {
+            prompt_tokens[..reuse].to_vec()
+        };
 
         let mut full_content = String::new();
         let mut completion_tokens = 0usize;
@@ -359,9 +389,9 @@ impl http::ModelBackend for ServeModelBackend {
         let (gen_toks, _stats) = spec::generate_incremental(
             &mut self.model,
             None,
-            &prompt_tokens,
+            delta_tokens,
             &mut history,
-            true,
+            reset_kv,
             max_gen,
             &mut sampler,
             SpecMode::None,
@@ -398,6 +428,10 @@ impl http::ModelBackend for ServeModelBackend {
                 finish_reason = "length".to_string();
             }
         }
+
+        // Update cached token sequence so the next turn can reuse it.
+        self.cached_tokens = prompt_tokens.clone();
+        self.cached_tokens.extend_from_slice(&gen_toks);
 
         Ok((full_content, finish_reason, prompt_tokens.len(), completion_tokens))
     }

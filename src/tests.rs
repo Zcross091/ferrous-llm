@@ -3351,6 +3351,53 @@ fn test_chat_stream_chunk_shape() {
 }
 
 #[test]
+fn test_prefix_reuse_len_kv_vs_recurrent() {
+    use crate::http::prefix_reuse_len;
+
+    // Pure KV-attention: longest matching prefix strictly shorter than incoming.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3, 4], &[1, 2, 3, 4, 5], false), 4);
+    assert_eq!(prefix_reuse_len(&[1, 2, 9, 9], &[1, 2, 3, 4], false), 2);
+    // Identical prompts keep len-1 so at least 1 delta token runs through forward.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3], false), 2);
+    assert_eq!(prefix_reuse_len(&[], &[1, 2, 3], false), 0);
+
+    // Recurrent (GDN / ShortConv): only reuse on strict extension, else reset to 0.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3, 4, 5], true), 3);
+    assert_eq!(prefix_reuse_len(&[1, 2, 9], &[1, 2, 3, 4], true), 0);
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3], true), 0);
+}
+
+#[test]
+fn test_request_queue_bounded_backpressure() {
+    use crate::http::RequestQueue;
+    use std::sync::Arc;
+
+    let q = Arc::new(RequestQueue::new(2));
+    let t1 = q.acquire().expect("slot 1");
+    assert_eq!(q.counts(), (1, 0));
+
+    let q2 = Arc::clone(&q);
+    let waiter = std::thread::spawn(move || {
+        let _t2 = q2.acquire().expect("slot 2 waits then acquires");
+    });
+
+    // Give waiter thread a moment to enter the FIFO queue.
+    for _ in 0..50 {
+        if q.counts() == (1, 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(q.counts(), (1, 1));
+    // Third concurrent request exceeds max_depth=2 -> rejected immediately.
+    assert!(q.acquire().is_err());
+
+    drop(t1);
+    waiter.join().expect("waiter finished");
+    assert_eq!(q.counts(), (0, 0));
+}
+
+#[test]
 fn test_serve_post_chat_sse_stream_end_to_end() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};

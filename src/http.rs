@@ -10,10 +10,16 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::collections::VecDeque;
 
 /// Hard cap on parsed request bytes (head + body).
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Maximum number of concurrent `/v1/chat/completions` requests accepted
+/// (1 actively running + up to 3 waiting in FIFO order). Requests arriving
+/// when full receive HTTP 429 instead of risking OOM on low-VRAM laptops.
+pub const MAX_CHAT_QUEUE_DEPTH: usize = 4;
 
 const ALLOWED_METHODS: &[&str] = &["GET", "HEAD", "POST"];
 
@@ -131,6 +137,110 @@ pub trait ModelBackend: Send + Sync {
         model: &str,
         stream: &mut dyn FnMut(Option<&str>, Option<&str>) -> bool,
     ) -> Result<(String, String, usize, usize), String>;
+}
+
+/// Bounded FIFO admission gate for `/v1/chat/completions` requests.
+/// Ensures at most one inference runs at a time and at most `max_depth`
+/// requests are admitted (active + queued) before returning HTTP 429.
+pub struct RequestQueue {
+    max_depth: usize,
+    state: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+struct QueueState {
+    next_ticket: u64,
+    serving: u64,
+    active: bool,
+    waiters: VecDeque<u64>,
+}
+
+/// RAII guard releasing the active inference slot when dropped.
+pub struct QueueTicket<'a> {
+    queue: &'a RequestQueue,
+}
+
+impl Drop for QueueTicket<'_> {
+    fn drop(&mut self) {
+        let mut st = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active = false;
+        st.serving = st.serving.wrapping_add(1);
+        self.queue.cv.notify_all();
+    }
+}
+
+impl RequestQueue {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth: max_depth.max(1),
+            state: Mutex::new(QueueState {
+                next_ticket: 0,
+                serving: 0,
+                active: false,
+                waiters: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Try to acquire a FIFO slot. Returns `Err(())` immediately if the queue
+    /// is already at `max_depth` (caller should respond with HTTP 429).
+    pub fn acquire(&self) -> Result<QueueTicket<'_>, ()> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let in_flight = st.waiters.len() + usize::from(st.active);
+        if in_flight >= self.max_depth {
+            return Err(());
+        }
+        let ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        st.waiters.push_back(ticket);
+        while st.active || st.waiters.front().copied() != Some(ticket) {
+            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        st.waiters.pop_front();
+        st.active = true;
+        Ok(QueueTicket { queue: self })
+    }
+
+    /// Snapshot of `(active, waiting)` counts for tests/diagnostics.
+    pub fn counts(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (usize::from(st.active), st.waiters.len())
+    }
+}
+
+static CHAT_QUEUE: OnceLock<RequestQueue> = OnceLock::new();
+
+fn chat_queue() -> &'static RequestQueue {
+    CHAT_QUEUE.get_or_init(|| RequestQueue::new(MAX_CHAT_QUEUE_DEPTH))
+}
+
+/// Compute the reusable token prefix length between `cached` (tokens currently
+/// held in the KV/recurrent cache) and `incoming` (the new full prompt).
+///
+/// - For pure KV-attention models (`is_recurrent == false`), any longest common
+///   prefix strictly shorter than `incoming.len()` is safe to reuse because
+///   the KV cache can simply be truncated back to that position.
+/// - For hybrid/recurrent architectures (`is_recurrent == true`, e.g. LFM2
+///   ShortConv, Qwen3.5/Qwen4 GDN), recurrent state cannot be rewound cleanly
+///   on a partial mismatch—only reuse when `incoming` strictly extends `cached`
+///   (`lcp == cached.len() && cached.len() < incoming.len()`). Otherwise return `0`.
+pub fn prefix_reuse_len(cached: &[u32], incoming: &[u32], is_recurrent: bool) -> usize {
+    if cached.is_empty() || incoming.is_empty() {
+        return 0;
+    }
+    let lcp = cached
+        .iter()
+        .zip(incoming.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Always leave at least 1 delta token to prefill so logits are computed.
+    let lcp = lcp.min(incoming.len().saturating_sub(1));
+    if is_recurrent {
+        if lcp == cached.len() { lcp } else { 0 }
+    } else {
+        lcp
+    }
 }
 
 /// Process-wide backend slot. Registration happens once at serve start;
@@ -454,9 +564,10 @@ pub fn chat_stream_chunk(
 }
 
 /// Handle a parsed `POST /v1/chat/completions` request end-to-end:
-/// validate chat params, run inference (or return a synthesized empty response
-/// when no backend is registered in unit tests), and write either a JSON body
-/// or an SSE stream terminated with `data: [DONE]\n\n`.
+/// validate chat params, admit through the bounded FIFO queue (429 if full),
+/// run inference (or return a synthesized empty response when no backend is
+/// registered in unit tests), and write either a JSON body or an SSE stream
+/// terminated with `data: [DONE]\n\n`.
 pub fn handle_post_chat_req(
     stream: &mut TcpStream,
     req: &Request,
@@ -477,6 +588,21 @@ pub fn handle_post_chat_req(
                 .and_then(|_| stream.flush())
                 .map_err(|e| format!("write: {e}"))?;
             return Err("400 written; connection must close".into());
+        }
+    };
+    let _ticket = match chat_queue().acquire() {
+        Ok(t) => t,
+        Err(()) => {
+            let body = r#"{"error":{"message":"server queue full; retry shortly","type":"rate_limit_error","code":"queue_full"}}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\nServer: ferrous-llm\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("write: {e}"))?;
+            return Ok(false);
         }
     };
     if cr.stream {
